@@ -1,0 +1,125 @@
+---
+title: "Credit Card Fraud Exploratory Analysis"
+author: "Bei Chha"
+date: "2026-07-22"
+output: html_document
+---
+
+```{r setup, message=FALSE, warning=FALSE}
+library(tidyverse)
+
+fraud <- read.csv("creditcard.csv")
+
+fraud <- fraud %>%
+  mutate(hour = (Time / 3600) %% 24)
+```
+
+## Introduction
+
+This analysis explores a dataset of 284,807 credit card transactions to answer a single question: what distinguishes fraudulent transactions from legitimate ones?
+
+The data contains 31 variables - transaction time, amount, a fraud label, and 28 anonymous features (V1–V28) produced by PCA to protect cardholder privacy. Because the features are anonymous, this analysis focuses on the two interpretable variables, Amount and Time, alongside the structure of the fraud label itself.
+
+Data: <https://www.kaggle.com/datasets/mlg-ulb/creditcardfraud>
+
+## The class imbalance
+
+```{r}
+fraud %>%
+  group_by(Class) %>%
+  summarise(n = n()) %>%
+  mutate(percentage = n / sum(n) * 100)
+```
+
+This command counts the amount of legit (Class 0) and fraud (Class 1) of transactions. Fraud represents 0.17% of the data, which is about 2 in every 1,000 transaction.
+
+## Aggregated amounts
+
+```{r}
+fraud %>%
+  group_by(Class) %>%
+  summarise(
+    count = n(), 
+    mean_amount = mean(Amount), 
+    median_amount = median(Amount), 
+    max_amount = max(Amount))
+```
+
+By finding the mean, median, and max amount - we can see the gap between mean and median is enormous. Mean = 122 Median = 9.25
+
+This means that a small number of large transactions are bringing the average up while most fraud sits closer to the median. For skewed distributions like this, the median tells more of the story as most fraud is in smaller amounts (\~\$9 for frauds and \~\$22 for legit).
+
+## Plot A. a histogram visual of transactions \< \$500
+
+```{r}
+ggplot(fraud, aes(x = Amount, fill = factor(Class))) +
+  geom_histogram(bins = 50) +
+  facet_wrap(~ Class, scales = "free_y") +
+  coord_cartesian(xlim = c(0, 500)) +
+  labs(title = "Transaction Amount Distribution: Fraud vs Legit (under $500)",
+       x = "Amount", fill = "Class")
+```
+
+The \$25,691 legit transaction and other bigger transactions stretch the x-axis. `coord_cartesian` allows us to zoom in on where \~95% of the transactions live. Outliers often obscure real patterns in the bulk of data, bounding and limiting the view reveals those patterns.
+
+`bins` is set too high to read the story of transactions within the \$9.25 median. To see underlying patterns through a histogram, the `binwidth` has to be set to be proportionately relevant to the median where we want to see the data and bounding it to lower transaction amounts.
+
+## Plot B. tuned histogram with set bins with transactions \< \$100
+
+```{r}
+fraud %>%
+  filter(Class == 1) %>%
+  ggplot(aes(x = Amount)) +
+  geom_histogram(binwidth = 2, fill = "#1f9e89") +
+  coord_cartesian(xlim = c(0, 100)) +
+  labs(title = "Fraud Transaction Amounts (under $100)",
+       subtitle = "Fine bins reveal the sub-$10 concentration",
+       x = "Amount", y = "Count")
+```
+
+Plot B is filtered through Class 1 which is frauds. Note that `bins` sets the number of bars while `binwidth` sets the dollar range that each bin will cover.
+
+1.  The median let us know typical frauds \~\$9.25
+2.  The gap, mean vs median revealed that the distribution was skewed with a few large outliers
+3.  The tuned histogram visualizes the patterns piled near \$0
+
+## Plot C. visual of fraud by the hour
+
+```{r}
+fraud %>%
+  filter(Class == 1) %>%
+  ggplot(aes(x = hour)) +
+  geom_histogram(binwidth = 1, fill = "#d1495b") +
+  labs(title = "Fraud Transactions by Hour of Day",
+       x = "Hour (0-23)", y = "Fraud count")
+
+fraud %>%
+  mutate(hour_bucket = floor(hour)) %>%
+  group_by(hour_bucket) %>%
+  summarise(
+    total = n(),
+    fraud_count = sum(Class),
+    fraud_rate = sum(Class) / n() * 100
+  ) %>%
+  print(n = 24)
+```
+
+Plot C visualizes the total amount of transactions and fraud per hour and the rate. The amount of frauds in an hour per transaction reveal the fraud_rate.
+
+-   I.Hour 2 has 57 frauds per 3328 transactions = 1.71
+-   II.Hour 11 has 53 frauds per 16856 transactions = 0.314
+-   III.The rate helps us verify a key indicator of fraud rate per total transactions that hour as it breaks down the confound of volume.
+
+## Conclusion
+
+Initial analysis:
+
+The majority of fraudulent transactions are very small, concentrated mostly \< \$10, which is consistent with credit card fraud behavior, where perpetrators will validate stolen cards with tiny charges before attempting larger purchases.
+
+A analysis of visualization can hide a real pattern easily as it can reveal one, understanding the right methodologies and resolutions is a part of analysis not just formatting skills.
+
+After tuning:
+
+By tuning the plots by `binwidth` to set the dollar range and bounding it to transactions \< \$100, we are able to discover real patterns that live in the data and do analysis to report such patterns.
+
+Creating `hour_bucket` allows us to create a view where total, fraud count, and fraud rate are represented by numbers for that certain hour. Fraud rate is roughly 6 to 10x higher in the 1am-4am window than during the day, despite overnight hours having the lowest transaction volume. The raw counts are misleading because of volume, fraud rate reveals the elevated risk.
