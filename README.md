@@ -65,4 +65,34 @@ Files
 fraud_analysis.Rmd — the analysis report (source)
 fraud_analysis.html — the knitted report
 analysis_scratch.R — exploratory console work that preceded the report
+
+ADDED: Jul 23rd 2026
+Predictive modeling
+Following the exploratory analysis, a logistic regression classifier was fit to predict fraud,
+using tidymodels for the full pipeline (stratified splitting, preprocessing recipe, workflow, and evaluation).
+
+Approach:
+The data was split 80/20 with stratification on the fraud label, preserving the 0.17% class balance in both halves.
+Without stratification, random assignment of 492 rare events could easily leave too few frauds in the test set to measure recall reliably.
+The test set contains 93 fraud cases, and every recall figure below rests on that sample.
+
+Preprocessing was defined as a recipe rather than applied ad hoc:
+raw Time was dropped (it is an index of seconds elapsed, not a property of the transaction,
+and the interpretable hour was already derived from it), and all numeric predictors were normalized so coefficients would be comparable across features spanning very different scales.
+Critically, the recipe learns its transformations from training data only and applies those stored values to the test set - preventing test-set information from leaking into the training transformation.
+
+The default threshold is the wrong one:
+At the conventional 0.5 cutoff, the model achieved 83.8% precision and 61.3% recall, catching 57 of 93 frauds while missing 36.
+
+Accuracy was 99.92%. A null model predicting "legitimate" for every transaction scores 99.84%.
+All that modeling bought 0.08 percentage points of accuracy while allowing 36 frauds through undetected.
+An empirical confirmation of the point raised in the exploratory analysis, that accuracy is meaningless at this base rate.
+(Cohen's kappa, which corrects for chance agreement, came in at 0.708, far below accuracy, and a more honest summary.)
+
+The reason for the conservatism is the threshold itself. Logistic regression outputs a probability per transaction; converting that to a label requires a cutoff,
+and 0.5 is inherited convention rather than a fitted parameter.
+At a 0.17% base rate, demanding greater than 50% confidence is a severe bar, and many genuinely suspicious transactions fall below it.
+
+21 additional frauds caught for 33 additional alerts and the model itself never changed.
+This is the most transferable finding of the project: a classifier's default threshold is a convention, not a result, and on heavily imbalanced data it is usually the wrong one.
 ```
