@@ -14,7 +14,7 @@ fraud <- fraud %>%
   mutate(hour = (Time / 3600) %% 24)
 ```
 
-## Introduction
+# Introduction
 
 This analysis explores a dataset of 284,807 credit card transactions to answer a single question: what distinguishes fraudulent transactions from legitimate ones?
 
@@ -123,3 +123,120 @@ After tuning:
 By tuning the plots by `binwidth` to set the dollar range and bounding it to transactions \< \$100, we are able to discover real patterns that live in the data and do analysis to report such patterns.
 
 Creating `hour_bucket` allows us to create a view where total, fraud count, and fraud rate are represented by numbers for that certain hour. Fraud rate is roughly 6 to 10x higher in the 1am-4am window than during the day, despite overnight hours having the lowest transaction volume. The raw counts are misleading because of volume, fraud rate reveals the elevated risk.
+
+# Predictive Modeling
+
+Can transaction features predict fraud, and how do you evaluate that when fraud is 0.17% of the data?
+
+## Setup and Split
+
+```{r}
+library(tidymodels)
+
+fraud <- fraud %>%
+  mutate(hour = (Time / 3600) %% 24,
+         Class = factor(Class, levels = c("0", "1")))
+
+set.seed(42)
+fraud_split <- initial_split(fraud, prop = 0.8, strata = Class)
+fraud_train <- training(fraud_split)
+fraud_test  <- testing(fraud_split)
+```
+
+The split is 80/20 stratified and seeded at 42 for reproducibility. Stratification splits within each class separately, preserving the 0.17% fraud on both ends. Train came out at 399 frauds (0.175%) and test at 93 (0.163%). Without stratification, random assignment of 492 rare events could easily land 70 or 120 on either sides. The point being, with 93 test frauds, recall has a resolution of about 1.1%, a single transaction crossing the line moves it. Every recall figure later should be read as an approximate.
+
+## Model Specification
+
+```{r}
+log_reg_spec <- logistic_reg() %>%
+  set_engine("glm") %>%
+  set_mode("classification")
+
+fraud_recipe <- recipe(Class ~ ., data = fraud_train) %>%
+  step_rm(Time) %>%
+  step_normalize(all_numeric_predictors())
+
+fraud_workflow <- workflow() %>%
+  add_recipe(fraud_recipe) %>%
+  add_model(log_reg_spec)
+
+fraud_fit <- fraud_workflow %>%
+  fit(data = fraud_train)
+
+fraud_fit
+
+fraud_preds <- fraud_fit %>%
+  predict(fraud_test) %>%
+  bind_cols(predict(fraud_fit, fraud_test, type = "prob")) %>%
+  bind_cols(fraud_test %>% select(Class))
+
+fraud_preds %>%
+  conf_mat(truth = Class, estimate = .pred_class)
+
+fraud_preds %>%
+  metrics(truth = Class, estimate = .pred_class)
+```
+
+`Time` is seconds elapsed since the first transaction in the dataset, acts as an index not a property of the transaction. Normalization matters because logistic regression coefficient on Amount and one on V4 would mean complete different things per unit. The recipe computes each columns mean and SD from training data only, then applies those stored values when preprocessing test data. If you normalized the entire dataset before splitting, test-set information would bleed into training transformation.
+
+### Default threshold Results
+
+Confusion matrix: 56,858 true negatives, 57 true positives, 36 false negatives, 11 false positives. Precision = 57/68 = 83.8%; recall = 57/93 = 61.3%. Accuracy = 56,915/56,962 = 99.92%. The comparison that matters: a null model predicting "legit" for everything scores 99.84%, so all that modeling bought 0.08 percentage points of accuracy, while the operationally relevant fact is that 36 frauds walked through undetected. Also worth noting: Cohen's kappa came in at 0.708, far below accuracy, because kappa corrects for chance agreement and isn't inflated by the majority class. When accuracy and kappa diverge that sharply, accuracy is measuring the base rate, not the model.
+
+## Tuning the threshold
+
+```{r}
+fraud_preds %>%
+  precision(truth = Class, estimate = .pred_class, event_level = "second")
+
+fraud_preds %>%
+  recall(truth = Class, estimate = .pred_class, event_level = "second")
+
+fraud_preds %>%
+  mutate(.pred_custom = factor(if_else(.pred_1 > 0.1, "1", "0"), levels = c("0", "1"))) %>%
+  conf_mat(truth = Class, estimate = .pred_custom)
+
+thresholds <- seq(0.005, 0.9, by = 0.005)
+
+threshold_results <- map_dfr(thresholds, function(t) {
+  preds <- fraud_preds %>%
+    mutate(.pred_custom = factor(if_else(.pred_1 > t, "1", "0"), levels = c("0", "1")))
+  
+  tibble(
+    threshold = t,
+    precision = precision_vec(preds$Class, preds$.pred_custom, event_level = "second"),
+    recall    = recall_vec(preds$Class, preds$.pred_custom, event_level = "second"),
+    f1        = f_meas_vec(preds$Class, preds$.pred_custom, event_level = "second"),
+    flagged   = sum(preds$.pred_custom == "1")
+  )
+})
+
+threshold_results %>% print(n = 20)
+```
+
+### Plot D. F1, Precision, Recall across classification thresholds chart
+
+```{r}
+threshold_results %>%
+  pivot_longer(c(precision, recall, f1), names_to = "metric", values_to = "value") %>%
+  ggplot(aes(x = threshold, y = value, color = metric)) +
+  geom_line(linewidth = 1) +
+  labs(title = "Precision, recall, and F1 across classification thresholds",
+       x = "Threshold", y = "Value")
+
+threshold_results %>% slice_max(f1, n = 5)
+```
+
+Logistic regression outputs P(fraud) per transaction; converting that to a label requires a cutoff, and 0.5 is inherited convention, not a fitted parameter. At a 0.17% base rate, demanding \>50% confidence is a severe bar, most genuinely suspicious transactions score well below it. F1 peaks at threshold 0.075 (precision 77.2%, recall 83.9%, 101 flagged). Compare to default: 78 caught vs 57, 15 missed vs 36, 101 alerts vs 68. So 21 additional frauds caught for 33 additional alerts. Precision rises and plateaus near 0.83 because a higher bar admits only high-confidence flags, which are more often correct; recall declines monotonically because more true fraud falls below the bar; F1 peaks early then falls because past the peak recall degrades faster than precision improves. Note also the flat band from 0.06–0.08 where recall is identical (0.839), no fraud probabilities lie in that interval, so lowering the threshold there adds false positives for zero additional catches.
+
+## Conclusion
+
+The asymmetry, a false negative means the fraud completes - funds lost, customer harmed, chargeback and remediation costs, and in a regulated context potentially a missed filing. A false positive means an analyst spends a few minutes reviewing and clears it. These costs differ by orders of magnitude, so a metric weighting them equally understates the case for recall. Specifically, 33 extra reviews across 57,000 transactions is negligible operational load for 21 additional frauds stopped. F1 is the harmonic mean of precision and recall with equal weight, which is a convenient default rather than a justified objective here. F-beta with beta=2 weights recall four times as heavily and would select a lower threshold. In practice, production systems often don't optimize a statistical metric at all - they tune to fill available analyst capacity ("maximize recall subject to ≤N alerts/day"), because alert volume is bounded by headcount.
+
+### Unexpected Results
+
+Standardized coefficients like: V4 (+1.03) and V10 (-0.88) dominate, then V14 (-0.53), V22 (+0.42), V13 (-0.33). Meanwhile Amount (+0.152) and hour (+0.063) are near the bottom. Intercept is -8.65, encoding the base rate - the model's prior is strongly "legit" before any feature is considered. Deviance dropped 5,863 -\> 1,778, roughly a 70% reduction, confirming the predictors carry real signal. The EDA findings on Amount and hour were correct - the sub-\$10 concentration and the 1.71% hour-2 rate are genuinely present - but marginal predictive value is a different question from whether a pattern exists. Once the model has V4/V10/V14, the additional information in Amount and hour is largely redundant or too weak to move predictions. A pattern can be real, statistically visible, and still nearly useless for prediction.
+
+### Limitations
+
+Test-set tuning, selecting 0.075 by evaluating on test data means that threshold is optimized to those specific 93 frauds, so its performance there is optimistically biased; a correct pipeline holds out a validation set for tuning and touches test only once, at the end. Sample size: 93 test frauds makes every rate estimate coarse and the threshold curve visibly jagged - the up and down is small-sample noise, not structure. V1–V28 are PCA components, so you can rank their influence but cannot say what V4 represents, which means the model is not explainable in the way a compliance or model-risk function would require. Only two days of data, so no day-of-week or seasonal effects, and no assessment of whether fraud patterns drift over time. Single model family, logistic regression assumes a linear relationship in log-odds; a tree-based model might capture interactions it can't.
